@@ -8,6 +8,7 @@
 import torch
 import triton
 import triton.language as tl
+import triton.experimental.tle.language as tle
 
 from fla.ops.common.chunk_h import chunk_bwd_dh, chunk_fwd_h
 from fla.ops.utils import prepare_chunk_indices
@@ -81,12 +82,12 @@ def chunk_gla_fwd_A_kernel_intra_sub_inter(
         # [BK,]
         b_gn = tl.load(p_gn, mask=m_k, other=0)
         # [BC, BK]
-        b_q = tl.load(p_q, boundary_check=(0, 1))
-        b_g = tl.load(p_g, boundary_check=(0, 1))
+        b_q = tle.load(p_q, boundary_check=(0, 1), is_async=True)
+        b_g = tle.load(p_g, boundary_check=(0, 1), is_async=True)
         b_qg = b_q * exp2(b_g - b_gn[None, :]) * scale
         # [BK, BC]
-        b_k = tl.load(p_k, boundary_check=(0, 1))
-        b_gk = tl.load(p_gk, boundary_check=(0, 1))
+        b_k = tle.load(p_k, boundary_check=(0, 1), is_async=True)
+        b_gk = tle.load(p_gk, boundary_check=(0, 1), is_async=True)
         b_kg = b_k * exp2(b_gn[:, None] - b_gk)
         # [BC, BC] using tf32 to improve precision here.
         b_A += tl.dot(b_qg, b_kg)
@@ -137,11 +138,7 @@ def chunk_gla_fwd_A_kernel_intra_sub_intra(
     if i_t * BT + i_i * BC >= T:
         return
 
-    o_i = tl.arange(0, BC)
-    o_k = tl.arange(0, BK)
-    o_A = (i_t * BT + i_i * BC + tl.arange(0, BC)) * H*BT + i_j * BC
-    m_k = o_k < K
-    m_A = (i_t * BT + i_i * BC + tl.arange(0, BC)) < T
+    m_s = tl.arange(0, BC)[:, None] >= tl.arange(0, BC)[None, :]
 
     q += (bos * H + i_h) * K
     k += (bos * H + i_h) * K
@@ -150,23 +147,21 @@ def chunk_gla_fwd_A_kernel_intra_sub_intra(
 
     p_q = tl.make_block_ptr(q, (T, K), (H*K, 1), (i_t * BT + i_i * BC, 0), (BC, BK), (1, 0))
     p_g = tl.make_block_ptr(g, (T, K), (H*K, 1), (i_t * BT + i_i * BC, 0), (BC, BK), (1, 0))
-    b_q = tl.load(p_q, boundary_check=(0, 1))
-    b_g = tl.load(p_g, boundary_check=(0, 1))
+    p_k = tl.make_block_ptr(k, (T, K), (H*K, 1), (i_t * BT + i_j * BC, 0), (BC, BK), (1, 0))
+    p_gk = tl.make_block_ptr(g, (T, K), (H*K, 1), (i_t * BT + i_j * BC, 0), (BC, BK), (1, 0))
+    p_A = tl.make_block_ptr(A, (T, BT), (H*BT, 1), (i_t * BT + i_i * BC, i_j * BC), (BC, BC), (1, 0))
 
-    p_k = k + (i_t * BT + i_j * BC) * H*K + o_k
-    p_gk = g + (i_t * BT + i_j * BC) * H*K + o_k
+    b_q = tle.load(p_q, boundary_check=(0, 1), is_async=True)
+    b_g = tle.load(p_g, boundary_check=(0, 1), is_async=True)
+    b_k = tle.load(p_k, boundary_check=(0, 1), is_async=True).to(tl.float32)
+    b_gk = tle.load(p_gk, boundary_check=(0, 1), is_async=True).to(tl.float32)
 
-    for j in range(0, min(BC, T - i_t * BT - i_i * BC)):
-        b_k = tl.load(p_k, mask=m_k, other=0).to(tl.float32)
-        b_gk = tl.load(p_gk, mask=m_k, other=0).to(tl.float32)
-        b_A = tl.sum(b_q * b_k[None, :] * exp2(b_g - b_gk[None, :]), 1) * scale
-        tl.store(A + o_A + j, b_A, mask=m_A)
-        p_k += H*K
-        p_gk += H*K
-
-    tl.debug_barrier()
-    b_A = tl.zeros([BC, BC], dtype=tl.float32)
-    tl.store(A + o_A[:, None] + o_i, b_A, mask=m_A[:, None] & (o_i[:, None] < o_i))
+    # Use tile dot to avoid a large [BC, BC, BK] temporary that can hurt occupancy.
+    b_qg = b_q * exp2(b_g)
+    b_kg = b_k * exp2(-b_gk)
+    b_A = tl.dot(b_qg, tl.trans(b_kg)) * scale
+    b_A = tl.where(m_s, b_A, 0.)
+    tl.store(p_A, b_A.to(p_A.dtype.element_ty), boundary_check=(0, 1))
 
 
 @triton.heuristics({
@@ -215,11 +210,7 @@ def chunk_gla_fwd_A_kernel_intra_sub_intra_split(
     if i_t * BT + i_i * BC >= T:
         return
 
-    o_i = tl.arange(0, BC)
-    o_k = i_k * BK + tl.arange(0, BK)
-    o_A = (i_t * BT + i_i * BC + tl.arange(0, BC)) * H*BC
-    m_k = o_k < K
-    m_A = (i_t * BT + i_i * BC + tl.arange(0, BC)) < T
+    m_s = tl.arange(0, BC)[:, None] >= tl.arange(0, BC)[None, :]
 
     q += (bos * H + i_h) * K
     k += (bos * H + i_h) * K
@@ -228,22 +219,20 @@ def chunk_gla_fwd_A_kernel_intra_sub_intra_split(
 
     p_q = tl.make_block_ptr(q, (T, K), (H*K, 1), (i_t * BT + i_i * BC, i_k * BK), (BC, BK), (1, 0))
     p_g = tl.make_block_ptr(g, (T, K), (H*K, 1), (i_t * BT + i_i * BC, i_k * BK), (BC, BK), (1, 0))
-    b_q = tl.load(p_q, boundary_check=(0, 1))
-    b_g = tl.load(p_g, boundary_check=(0, 1))
+    p_k = tl.make_block_ptr(k, (T, K), (H*K, 1), (i_t * BT + i_j * BC, i_k * BK), (BC, BK), (1, 0))
+    p_gk = tl.make_block_ptr(g, (T, K), (H*K, 1), (i_t * BT + i_j * BC, i_k * BK), (BC, BK), (1, 0))
+    p_A = tl.make_block_ptr(A, (T, BC), (H*BC, 1), (i_t * BT + i_i * BC, 0), (BC, BC), (1, 0))
 
-    p_k = k + (i_t * BT + i_j * BC) * H*K + o_k
-    p_gk = g + (i_t * BT + i_j * BC) * H*K + o_k
-    for j in range(0, min(BC, T - i_t * BT - i_i * BC)):
-        b_k = tl.load(p_k, mask=m_k, other=0).to(tl.float32)
-        b_gk = tl.load(p_gk, mask=m_k, other=0).to(tl.float32)
-        b_A = tl.sum(b_q * b_k[None, :] * exp2(b_g - b_gk[None, :]), 1) * scale
-        tl.store(A + o_A + j, b_A, mask=m_A)
-        p_k += H*K
-        p_gk += H*K
+    b_q = tle.load(p_q, boundary_check=(0, 1), is_async=True)
+    b_g = tle.load(p_g, boundary_check=(0, 1), is_async=True)
+    b_k = tle.load(p_k, boundary_check=(0, 1), is_async=True).to(tl.float32)
+    b_gk = tle.load(p_gk, boundary_check=(0, 1), is_async=True).to(tl.float32)
 
-    tl.debug_barrier()
-    b_A = tl.zeros([BC, BC], dtype=tl.float32)
-    tl.store(A + o_A[:, None] + o_i, b_A, mask=m_A[:, None] & (o_i[:, None] < o_i))
+    b_qg = b_q * exp2(b_g)
+    b_kg = b_k * exp2(-b_gk)
+    b_A = tl.dot(b_qg, tl.trans(b_kg)) * scale
+    b_A = tl.where(m_s, b_A, 0.)
+    tl.store(p_A, b_A.to(p_A.dtype.element_ty), boundary_check=(0, 1))
 
 
 @triton.heuristics({
@@ -355,7 +344,7 @@ def chunk_gla_fwd_kernel_o(
     A += (bos * HV + i_hv) * BT
 
     b_o = tl.zeros([BT, BV], dtype=tl.float32)
-    for i_k in range(tl.cdiv(K, BK)):
+    for i_k in tl.range(0, tl.cdiv(K, BK), num_stages=2):
         p_q = tl.make_block_ptr(q, (T, K), (H*K, 1), (i_t * BT, i_k * BK), (BT, BK), (1, 0))
         p_g = tl.make_block_ptr(g, (T, K), (HV*K, 1), (i_t * BT, i_k * BK), (BT, BK), (1, 0))
         if STATE_V_FIRST:
@@ -363,26 +352,31 @@ def chunk_gla_fwd_kernel_o(
         else:
             p_h = tl.make_block_ptr(h, (K, V), (V, 1), (i_k * BK, i_v * BV), (BK, BV), (1, 0))
 
+        # # [BT, BK]
+        # b_q = tl.load(p_q, boundary_check=(0, 1))
+        # # [BT, BK]
+        # b_g = tl.load(p_g, boundary_check=(0, 1)).to(tl.float32)
+        # Use TLE async load metadata to improve load/compute overlap in the K loop.
+        b_q = tle.load(p_q, boundary_check=(0, 1), is_async=True)
         # [BT, BK]
-        b_q = tl.load(p_q, boundary_check=(0, 1))
-        # [BT, BK]
-        b_g = tl.load(p_g, boundary_check=(0, 1)).to(tl.float32)
+        b_g = tle.load(p_g, boundary_check=(0, 1), is_async=True).to(tl.float32)
+        b_h = tle.load(p_h, boundary_check=(0, 1), is_async=True)
+
+
         # [BT, BK]
         b_qg = (b_q * exp2(b_g)).to(b_q.dtype)
-        b_h = tl.load(p_h, boundary_check=(0, 1))
-        if i_k >= 0:
-            if STATE_V_FIRST:
-                b_o += tl.dot(b_qg, tl.trans(b_h).to(b_qg.dtype))
-            else:
-                b_o += tl.dot(b_qg, b_h.to(b_qg.dtype))
+        if STATE_V_FIRST:
+            b_o += tl.dot(b_qg, tl.trans(b_h).to(b_qg.dtype))
+        else:
+            b_o += tl.dot(b_qg, b_h.to(b_qg.dtype))
     b_o *= scale
     p_v = tl.make_block_ptr(v, (T, V), (HV*V, 1), (i_t * BT, i_v * BV), (BT, BV), (1, 0))
     p_o = tl.make_block_ptr(o, (T, V), (HV*V, 1), (i_t * BT, i_v * BV), (BT, BV), (1, 0))
     p_A = tl.make_block_ptr(A, (T, BT), (HV*BT, 1), (i_t * BT, 0), (BT, BT), (1, 0))
     # [BT, BV]
-    b_v = tl.load(p_v, boundary_check=(0, 1))
+    b_v = tle.load(p_v, boundary_check=(0, 1), is_async=True)
     # [BT, BT]
-    b_A = tl.load(p_A, boundary_check=(0, 1))
+    b_A = tle.load(p_A, boundary_check=(0, 1), is_async=True)
     b_A = tl.where(m_s, b_A, 0.).to(b_v.dtype)
     b_o += tl.dot(b_A, b_v)
     tl.store(p_o, b_o.to(p_o.dtype.element_ty), boundary_check=(0, 1))
@@ -436,23 +430,23 @@ def chunk_gla_bwd_kernel_intra(
 
     p_g = tl.make_block_ptr(g + (bos*H + i_h) * K, (T, K), (H*K, 1), (i_t * BT + i_i * BC, i_k * BK), (BC, BK), (1, 0))
     # [BC, BK]
-    b_g = tl.load(p_g, boundary_check=(0, 1))
+    b_g = tle.load(p_g, boundary_check=(0, 1), is_async=True)
 
     b_dq = tl.zeros([BC, BK], dtype=tl.float32)
     if i_i > 0:
         p_gn = g + (bos + i_t * BT + i_i * BC) * H*K + i_h*K + o_k
         # [BK,]
-        b_gn = tl.load(p_gn, mask=m_k, other=0)
+        b_gn = tle.load(p_gn, mask=m_k, other=0, is_async=True)
         for i_j in range(0, i_i):
             p_k = tl.make_block_ptr(k+(bos*H+i_h)*K, (T, K), (H*K, 1), (i_t*BT+i_j*BC, i_k * BK), (BC, BK), (1, 0))
             p_gk = tl.make_block_ptr(g+(bos*H+i_h)*K, (T, K), (H*K, 1), (i_t*BT+i_j*BC, i_k * BK), (BC, BK), (1, 0))
             p_dA = tl.make_block_ptr(dA+(bos*H+i_h)*BT, (T, BT), (H*BT, 1), (i_t*BT+i_i*BC, i_j * BC), (BC, BC), (1, 0))
             # [BC, BK]
-            b_k = tl.load(p_k, boundary_check=(0, 1))
-            b_gk = tl.load(p_gk, boundary_check=(0, 1))
+            b_k = tle.load(p_k, boundary_check=(0, 1), is_async=True)
+            b_gk = tle.load(p_gk, boundary_check=(0, 1), is_async=True)
             b_kg = b_k * exp2(b_gn[None, :] - b_gk)
             # [BC, BC]
-            b_dA = tl.load(p_dA, boundary_check=(0, 1))
+            b_dA = tle.load(p_dA, boundary_check=(0, 1), is_async=True)
 
             b_dq += tl.dot(b_dA, b_kg)
         b_dq *= exp2(b_g - b_gn[None, :])
@@ -465,10 +459,10 @@ def chunk_gla_bwd_kernel_intra(
 
     for j in range(0, min(BC, T - i_t * BT - i_i * BC)):
         # [BC,]
-        b_dA = tl.load(dA + o_dA + j, mask=m_dA, other=0)
+        b_dA = tle.load(dA + o_dA + j, mask=m_dA, other=0, is_async=True)
         # [BK,]
-        b_kj = tl.load(p_kj, mask=m_k, other=0).to(tl.float32)
-        b_gkj = tl.load(p_gkj, mask=m_k, other=0).to(tl.float32)
+        b_kj = tle.load(p_kj, mask=m_k, other=0, is_async=True).to(tl.float32)
+        b_gkj = tle.load(p_gkj, mask=m_k, other=0, is_async=True).to(tl.float32)
         # [BC, BK]
         m_i = o_i[:, None] >= j
         # [BC, BK]
@@ -487,7 +481,7 @@ def chunk_gla_bwd_kernel_intra(
         p_gn = g + (bos + min(i_t * BT + i_i * BC + BC, T) - 1) * H*K + i_h * K + o_k
 
         # [BK,]
-        b_gn = tl.load(p_gn, mask=m_k, other=0)
+        b_gn = tle.load(p_gn, mask=m_k, other=0, is_async=True)
         for i_j in range(i_i + 1, NC):
             p_q = tl.make_block_ptr(q + (bos*H+i_h)*K, (T, K), (H*K, 1), (i_t*BT+i_j*BC, i_k*BK), (BC, BK), (1, 0))
             p_gq = tl.make_block_ptr(g + (bos*H+i_h)*K, (T, K), (H*K, 1), (i_t*BT+i_j*BC, i_k*BK), (BC, BK), (1, 0))
@@ -496,11 +490,11 @@ def chunk_gla_bwd_kernel_intra(
             o_j = i_t * BT + i_j * BC + o_i
             m_j = o_j < T
             # [BC, BK]
-            b_q = tl.load(p_q, boundary_check=(0, 1))
-            b_gq = tl.load(p_gq, boundary_check=(0, 1))
+            b_q = tle.load(p_q, boundary_check=(0, 1), is_async=True)
+            b_gq = tle.load(p_gq, boundary_check=(0, 1), is_async=True)
             b_qg = b_q * tl.where(m_j[:, None], exp2(b_gq - b_gn[None, :]), 0)
             # [BC, BC]
-            b_dA = tl.load(p_dA, boundary_check=(0, 1))
+            b_dA = tle.load(p_dA, boundary_check=(0, 1), is_async=True)
             # [BC, BK]
             # (SY 09/17) important to not use bf16 here to have a good precision.
             b_dk += tl.dot(b_dA, b_qg)
@@ -511,10 +505,10 @@ def chunk_gla_bwd_kernel_intra(
     p_dk = tl.make_block_ptr(dk + (bos*H+i_h)*K, (T, K), (H*K, 1), (i_t * BT + i_i * BC, i_k * BK), (BC, BK), (1, 0))
     for j in range(0, min(BC, T - i_t * BT - i_i * BC)):
         # [BC,]
-        b_dA = tl.load(dA + o_dA + j * H*BT)
+        b_dA = tle.load(dA + o_dA + j * H*BT, is_async=True)
         # [BK,]
-        b_qj = tl.load(p_qj, mask=m_k, other=0).to(tl.float32)
-        b_gqj = tl.load(p_gqj, mask=m_k, other=0).to(tl.float32)
+        b_qj = tle.load(p_qj, mask=m_k, other=0, is_async=True).to(tl.float32)
+        b_gqj = tle.load(p_gqj, mask=m_k, other=0, is_async=True).to(tl.float32)
         # [BC, BK]
         m_i = o_i[:, None] <= j
         b_dk += tl.where(m_i, b_dA[:, None] * b_qj[None, :] * exp2(b_gqj[None, :] - b_g), 0.)
@@ -529,7 +523,7 @@ def chunk_gla_bwd_kernel_intra(
 @fla_cache_autotune(
     configs=[
         triton.Config({}, num_warps=num_warps, num_stages=num_stages)
-        for num_warps in [1, 2, 4, 8]
+        for num_warps in [1, 2, 4]
         for num_stages in [2, 3, 4]
     ],
     key=['BV', 'BT'],
@@ -563,8 +557,8 @@ def chunk_gla_bwd_kernel_dA(
     for i_v in range(tl.cdiv(V, BV)):
         p_do = tl.make_block_ptr(do + (bos*H + i_h) * V, (T, V), (H*V, 1), (i_t * BT, i_v * BV), (BT, BV), (1, 0))
         p_v = tl.make_block_ptr(v + (bos*H + i_h) * V, (V, T), (1, H*V), (i_v * BV, i_t * BT), (BV, BT), (0, 1))
-        b_v = tl.load(p_v, boundary_check=(0, 1))
-        b_do = tl.load(p_do, boundary_check=(0, 1))
+        b_v = tle.load(p_v, boundary_check=(0, 1), is_async=True)
+        b_do = tle.load(p_do, boundary_check=(0, 1), is_async=True)
 
         b_dA += tl.dot(b_do, b_v)
 
@@ -1338,7 +1332,7 @@ class ChunkGLAFunction(torch.autograd.Function):
 
 
 @torch.compiler.disable
-def chunk_gla(
+def chunk_gla_tle(
     q: torch.Tensor,
     k: torch.Tensor,
     v: torch.Tensor,
@@ -1388,7 +1382,7 @@ def chunk_gla(
         >>> import torch
         >>> import torch.nn.functional as F
         >>> from einops import rearrange
-        >>> from fla.ops.gla import chunk_gla
+        >>> from fla.ops.gla import chunk_gla_tle
         # inputs with equal lengths
         >>> B, T, H, K, V = 4, 2048, 4, 512, 512
         >>> q = torch.randn(B, T, H, K, device='cuda')
@@ -1396,7 +1390,7 @@ def chunk_gla(
         >>> v = torch.randn(B, T, H, V, device='cuda')
         >>> g = F.logsigmoid(torch.randn(B, T, H, K, device='cuda'))
         >>> h0 = torch.randn(B, H, K, V, device='cuda')
-        >>> o, ht = chunk_gla(
+        >>> o, ht = chunk_gla_tle(
             q, k, v, g,
             initial_state=h0,
             output_final_state=True
@@ -1405,7 +1399,7 @@ def chunk_gla(
         >>> q, k, v, g = map(lambda x: rearrange(x, 'b t h d -> 1 (b t) h d'), (q, k, v, g))
         # for a batch with 4 sequences, `cu_seqlens` with 5 start/end positions are expected
         >>> cu_seqlens = q.new_tensor([0, 2048, 4096, 6144, 8192], dtype=torch.long)
-        >>> o, ht = chunk_gla(
+        >>> o, ht = chunk_gla_tle(
             q, k, v, g,
             initial_state=h0,
             output_final_state=True,
